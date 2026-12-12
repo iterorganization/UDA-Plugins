@@ -1520,14 +1520,77 @@ int uda::plugins::imas::Plugin::list_files(IDAM_PLUGIN_INTERFACE* plugin_interfa
  */
 int uda::plugins::imas::Plugin::begin_arraystruct_action(IDAM_PLUGIN_INTERFACE* plugin_interface)
 {
-#ifdef NO_IMAS
-    RAISE_PLUGIN_ERROR("Plugin compiled without IMAS lowlevel - can only be used for mapped data");
-#else
     REQUEST_DATA* request_data = plugin_interface->request_data;
 
     const char* uri = "";
     FIND_REQUIRED_STRING_VALUE(plugin_interface->request_data->nameValueList, uri)
 
+    const char* path = "";
+    FIND_REQUIRED_STRING_VALUE(request_data->nameValueList, path)
+
+    if (_open_entries.count(uri) == 0) {
+        int const return_code = open(plugin_interface);
+        if (return_code != 0) {
+            return return_code;
+        }
+    }
+
+    auto& entry = _open_entries.at(uri);
+
+    if (entry.is_mapped) {
+        // Mapped data: the size of an array of structures is a rank-0 INT leaf
+        // in the mapping ('channel' holds the number of channels; its comment
+        // names this protocol). Forward the size request in the same form that
+        // read_mapped_data_r sends for is_size nodes.
+        //
+        // When the path is not mapped (metadata arrays such as
+        // ids_properties/provenance/node or code/library, which the data source
+        // does not provide), report an empty array instead of failing the whole
+        // read: the access layer treats unmapped leaves as empty and failed
+        // sizes are skipped in the get() flow, so an empty AoS is consistent
+        // with the rest of the mapped-data behaviour.
+        std::deque<std::string> tokens;
+        boost::split(tokens, std::string(path), boost::is_any_of("/"), boost::token_compress_on);
+
+        auto ids = tokens.front();
+        tokens.pop_front();
+        if (!tokens.empty() && is_integer(tokens.front())) {
+            ids += "/" + tokens.front();
+            tokens.pop_front();
+        }
+
+        std::string node;
+        std::string delim;
+        while (!tokens.empty()) {
+            node += delim + tokens.front();
+            tokens.pop_front();
+            delim = "/";
+        }
+
+        IDSData data = {};
+        data.path = node.empty() ? ids : ids + "/" + node;
+        data.rank = 0;
+        data.datatype = INTEGER_DATA;
+        data.is_size = true;
+
+        int const rc = get_mapped_data(entry, ids, plugin_interface, data);
+        if (rc != 0) {
+            // Drop the error raised by the failed lookup so the response stays
+            // a clean size (0) instead of an error. The original message is
+            // already in the server log (RAISE_PLUGIN_ERROR logs it).
+            initUdaErrorStack();
+            plugin_interface->error_stack.nerrors = 0;
+            setReturnDataIntScalar(plugin_interface->data_block, 0, nullptr);
+            return 0;
+        }
+
+        setReturnDataIntScalar(plugin_interface->data_block, data.size, nullptr);
+        return 0;
+    }
+
+#ifdef NO_IMAS
+    RAISE_PLUGIN_ERROR("Plugin compiled without IMAS lowlevel - can only be used for mapped data");
+#else
     const char* access = nullptr;
     FIND_REQUIRED_STRING_VALUE(plugin_interface->request_data->nameValueList, access)
 
@@ -1540,20 +1603,8 @@ int uda::plugins::imas::Plugin::begin_arraystruct_action(IDAM_PLUGIN_INTERFACE* 
     const char* interp = nullptr;
     FIND_REQUIRED_STRING_VALUE(plugin_interface->request_data->nameValueList, interp)
 
-    const char* path = "";
-    FIND_REQUIRED_STRING_VALUE(request_data->nameValueList, path)
-
     const char* timebase = "";
     FIND_REQUIRED_STRING_VALUE(request_data->nameValueList, timebase)
-
-    if (_open_entries.count(uri) == 0) {
-        int const return_code = open(plugin_interface);
-        if (return_code != 0) {
-            return return_code;
-        }
-    }
-
-    auto& entry = _open_entries.at(uri);
 
     std::deque<std::string> tokens;
     boost::split(tokens, path, boost::is_any_of("/"), boost::token_compress_on);
