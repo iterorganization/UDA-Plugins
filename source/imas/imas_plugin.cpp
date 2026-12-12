@@ -694,7 +694,31 @@ int uda::plugins::imas::Plugin::get_mapped_data(const Entry& entry, const std::s
     DATA_BLOCK* data_block = nullptr;
 
     if (host == "localhost" || host == host_name) {
+        // callPlugin() shallow-copies the caller's REQUEST_DATA and re-parses
+        // the forwarded signal into that copy in place: makeRequestData() ->
+        // name_value_pairs() realloc()s and overwrites the shared nameValueList.
+        // When the forwarded signal carries more pairs than the caller's list
+        // can hold (listSize), realloc() can move the array and leave the
+        // server's request dangling; the server then crashes in
+        // freeRequestBlock() -> freeNameValueList() -> free().
+        //
+        // Hand callPlugin a copy of the caller's request with the writable
+        // structures (name-value list, subset, put blocks) cleared, so the
+        // re-parse allocates its own storage and the server's request is left
+        // untouched. Inheriting the rest of the request also preserves the
+        // client-provided api_delim: with an empty delimiter, extract_archive()
+        // matches the empty string at offset 0 and recurses forever.
+        REQUEST_DATA* const saved_request_data = plugin_interface->request_data;
+        REQUEST_DATA dummy_request = *saved_request_data;
+        dummy_request.nameValueList = {};
+        dummy_request.datasubset = {};
+        dummy_request.putDataBlockList = {};
+        plugin_interface->request_data = &dummy_request;
+
         int return_code = callPlugin(plugin_interface->pluginList, request.c_str(), plugin_interface);
+
+        plugin_interface->request_data = saved_request_data;
+
         if (return_code != 0) {
             return return_code;
         }
